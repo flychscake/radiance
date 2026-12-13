@@ -11,7 +11,8 @@ Its HTTP and WebSocket API speaks OpenAI (`/v1/chat/completions`, `/v1/completio
 This fork adds training-free, AQL-graph-safe test-time MoE active-expert overrides (`--moe-top-k`) with **Watch Your Norms** routed-weight rescaling from:
 
 > **Watch Your Norms: On Test-Time Expert Reduction in Multilingual MoEs**  
-> Benedikt Ebing & Goran Glavaš, EMNLP 2026 ([arXiv:2612.13386](https://arxiv.org/abs/2612.13386))
+> Benedikt Ebing & Goran Glavaš, EMNLP 2026 ([arXiv:2612.13386](https://arxiv.org/abs/2612.13386))  
+> SGLang reference hook & Qwen4-35B-A3B benchmarks: [namastex888/w1_topk_hook gist](https://gist.github.com/namastex888/89d6b67857b793d7cd961258d286dedc)
 
 When changing an MoE model's active expert count `r` at inference time (`r < k_train` for speed or `r > k_train` for higher accuracy), standard TopK renormalization rescales the kept `r` weights to sum to `1.0`, distorting the MoE block's residual norm. Under `moe-norm-mode: token_alpha` (Eq. 4), routed expert weights are normalized against the `k_train` probability mass instead (leaving shared experts untouched):
 
