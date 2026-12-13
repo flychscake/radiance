@@ -7954,6 +7954,50 @@ TEST(op_router_topk) {
     CHECK_NEAR(w2.at(1), 0.26894142f, 1e-6);
 }
 
+TEST(op_router_topk_watch_your_norms) {
+    /* Softmax over {3, 2, 1, 0, -1, -2}: descending experts are {0, 1, 2, 3, 4, 5}. */
+    T lg(RAD_F32, {1, 6}); lg.f({3, 2, 1, 0, -1, -2});
+    float probs[6], z = 0.0f;
+    for (int i = 0; i < 6; ++i) { probs[i] = std::exp((float)(3 - i) - 3.0f); z += probs[i]; }
+    for (int i = 0; i < 6; ++i) probs[i] /= z;
+    const float sum2 = probs[0] + probs[1];
+    const float sum4 = sum2 + probs[2] + probs[3];
+
+    /* Eq. 4 token_alpha with r < k_train (r=2, k_train=4): weights sum to alpha = sum2 / sum4 < 1. */
+    T ids_lo(RAD_I32, {1, 2}), w_lo(RAD_F32, {1, 2});
+    CHECK_OK(run("router_topk", A().t(lg).t(ids_lo).t(w_lo)
+        .i("M", 1).i("n_expert", 6).i("top_k", 2).i("norm", 1).i("norm_k", 4).s("dtype", "f32")));
+    CHECK_EQ(ids_lo.iat(0), 0LL); CHECK_EQ(ids_lo.iat(1), 1LL);
+    CHECK_NEAR(w_lo.at(0), probs[0] / sum4, 1e-6);
+    CHECK_NEAR(w_lo.at(1), probs[1] / sum4, 1e-6);
+    CHECK_NEAR(w_lo.at(0) + w_lo.at(1), sum2 / sum4, 1e-6);
+
+    /* Eq. 4 token_alpha with r > k_train (r=4, k_train=2): weights sum to alpha = sum4 / sum2 > 1. */
+    T ids_hi(RAD_I32, {1, 4}), w_hi(RAD_F32, {1, 4});
+    CHECK_OK(run("router_topk", A().t(lg).t(ids_hi).t(w_hi)
+        .i("M", 1).i("n_expert", 6).i("top_k", 4).i("norm", 1).i("norm_k", 2).s("dtype", "f32")));
+    float s_hi = 0.0f;
+    for (int i = 0; i < 4; ++i) {
+        CHECK_EQ(ids_hi.iat(i), (int64_t)i);
+        CHECK_NEAR(w_hi.at(i), probs[i] / sum2, 1e-6);
+        s_hi += w_hi.at(i);
+    }
+    CHECK_NEAR(s_hi, sum4 / sum2, 1e-6);
+
+    /* Eq. 3 global_alpha: renormalised weights scaled by 0.70. */
+    T ids_g(RAD_I32, {1, 2}), w_g(RAD_F32, {1, 2});
+    CHECK_OK(run("router_topk", A().t(lg).t(ids_g).t(w_g)
+        .i("M", 1).i("n_expert", 6).i("top_k", 2).i("norm", 1).d("norm_alpha", 0.70).s("dtype", "f32")));
+    CHECK_NEAR(w_g.at(0), 0.70f * probs[0] / sum2, 1e-6);
+    CHECK_NEAR(w_g.at(1), 0.70f * probs[1] / sum2, 1e-6);
+
+    /* Fused router_topk_scatter forwards norm_k identically. */
+    T ids_s(RAD_I32, {1, 4}), w_s(RAD_F32, {1, 4}), sorted(RAD_I32, {4}), off(RAD_I32, {7}), cnt(RAD_I32, {6});
+    CHECK_OK(run("router_topk_scatter", A().t(lg).t(ids_s).t(w_s).t(sorted).t(off).t(cnt)
+        .i("M", 1).i("n_expert", 6).i("n_local", 6).i("top_k", 4).i("norm", 1).i("norm_k", 2).s("dtype", "f32")));
+    for (int i = 0; i < 4; ++i) CHECK_NEAR(w_s.at(i), w_hi.at(i), 1e-6);
+}
+
 TEST(op_router_gemm_topk_scatter) {
     /* THE GATE-ABSENT FORM: the plugin-owned shared arm issues the gate itself, so the fused op
      * resolves with `gate_b` and `gate` as NULL SLOTS. Two tokens, three columns, four experts,

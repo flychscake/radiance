@@ -497,8 +497,8 @@ struct SlotSink {
 template <uint32_t MAXOWN>
 __device__ __forceinline__ void router_topk_row(
     const uint16_t* __restrict__ lg, int32_t* __restrict__ ids, uint16_t* __restrict__ w,
-    uint32_t m, uint32_t n_expert, uint32_t top_k, uint32_t lg_ld, int norm, uint32_t lane,
-    SlotSink snk) {
+    uint32_t m, uint32_t n_expert, uint32_t top_k, uint32_t lg_ld, int norm, uint32_t norm_k,
+    float norm_alpha, uint32_t lane, SlotSink snk) {
     const uint16_t* row = lg + (size_t)m * lg_ld;
     uint16_t raw[MAXOWN];
 #pragma unroll
@@ -525,10 +525,12 @@ __device__ __forceinline__ void router_topk_row(
     sum = gen_wave_sum32(sum);
     const float inv = sum > 0.0f ? 1.0f / sum : 0.0f;
 
+    const uint32_t eff_norm_k = (norm && norm_k > 0u) ? norm_k : top_k;
+    const uint32_t sel_k      = top_k > eff_norm_k ? top_k : eff_norm_k;
     uint32_t P     = 0xFFFFFFFFu;
     uint32_t mykey = 0u;
     uint32_t nsel  = 0;
-    for (uint32_t r = 0; r < top_k; ++r) {
+    for (uint32_t r = 0; r < sel_k; ++r) {
         uint32_t d = 0xFFFFFFFFu;
 #pragma unroll
         for (uint32_t i = 0; i < MAXOWN; ++i) {
@@ -543,16 +545,27 @@ __device__ __forceinline__ void router_topk_row(
     }
     const float    p  = __expf(bf16_to_f32(topk_key_raw(mykey)) - mx) * inv;
     const uint16_t pb = f32_to_bf16(p);
+    const uint32_t nnorm = nsel < eff_norm_k ? nsel : eff_norm_k;
+    const uint32_t nemit = nsel < top_k ? nsel : top_k;
     float wsum = 0.0f;
-    for (uint32_t r = 0; r < nsel; ++r) wsum += __shfl(p, (int)r, 32);
-    if (lane < nsel) {
+    for (uint32_t r = 0; r < nnorm; ++r) wsum += __shfl(p, (int)r, 32);
+    if (lane < nemit) {
         ids[(size_t)m * top_k + lane] = (int32_t)(~mykey & 0xFFFFu);
-        w[(size_t)m * top_k + lane]   = (norm && wsum > 0.0f)
-                                      ? f32_to_bf16(bf16_to_f32(pb) * (1.0f / wsum)) : pb;
+        if ((norm && wsum > 0.0f) || norm_alpha != 1.0f) {
+            float wf = bf16_to_f32(pb);
+            if (norm && wsum > 0.0f) {
+                const float denom = (norm_k > 0u && norm_k != top_k) ? fmaxf(wsum, 1e-8f) : wsum;
+                wf *= (1.0f / denom);
+            }
+            if (norm_alpha != 1.0f) wf *= norm_alpha;
+            w[(size_t)m * top_k + lane] = f32_to_bf16(wf);
+        } else {
+            w[(size_t)m * top_k + lane] = pb;
+        }
     }
     if (snk.e && lane < top_k) {
         const int32_t e  = (int32_t)(~mykey & 0xFFFFu) - snk.base;
-        const bool    ok = lane < nsel && e >= 0 && e < (int32_t)snk.n_local;
+        const bool    ok = lane < nemit && e >= 0 && e < (int32_t)snk.n_local;
         snk.e[m * top_k + lane] = ok ? sort_place(e, snk.n_local, snk.prot) : -1;
     }
 }
@@ -560,11 +573,12 @@ __device__ __forceinline__ void router_topk_row(
 template <uint32_t NW, uint32_t MAXOWN>
 __global__ __launch_bounds__(NW * kWave) void router_topk_kernel(
     const uint16_t* __restrict__ lg, int32_t* __restrict__ ids, uint16_t* __restrict__ w,
-    uint32_t M, uint32_t n_expert, uint32_t top_k, uint32_t lg_ld, int norm) {
+    uint32_t M, uint32_t n_expert, uint32_t top_k, uint32_t lg_ld, int norm, uint32_t norm_k,
+    float norm_alpha) {
     const uint32_t wave = threadIdx.x / kWave, lane = threadIdx.x % kWave;
     const uint32_t m = blockIdx.x * NW + wave;
     if (m >= M) return;
-    router_topk_row<MAXOWN>(lg, ids, w, m, n_expert, top_k, lg_ld, norm, lane,
+    router_topk_row<MAXOWN>(lg, ids, w, m, n_expert, top_k, lg_ld, norm, norm_k, norm_alpha, lane,
                             SlotSink{nullptr, 0, 0, Protect{}});
 }
 
@@ -573,13 +587,14 @@ __global__ __launch_bounds__(NW * kWave) void router_topk_scatter_kernel(
     const uint16_t* __restrict__ lg, int32_t* __restrict__ ids, uint16_t* __restrict__ w,
     int32_t* __restrict__ sorted, int32_t* __restrict__ off, int32_t* __restrict__ cnt,
     uint32_t M, uint32_t n_expert, uint32_t n_local, uint32_t top_k, uint32_t lg_ld, int norm,
-    int32_t base, Protect prot) {
+    uint32_t norm_k, float norm_alpha, int32_t base, Protect prot) {
     __shared__ ScatterLds<NW> sl;
     const uint32_t wave = threadIdx.x / kWave, lane = threadIdx.x % kWave;
     for (uint32_t e = threadIdx.x; e < n_local; e += blockDim.x) sl.cnt[e] = 0;
     const SlotSink snk{sl.e, base, n_local, prot};
     for (uint32_t m = wave; m < M; m += NW)
-        router_topk_row<MAXOWN>(lg, ids, w, m, n_expert, top_k, lg_ld, norm, lane, snk);
+        router_topk_row<MAXOWN>(lg, ids, w, m, n_expert, top_k, lg_ld, norm, norm_k, norm_alpha,
+                                lane, snk);
     __syncthreads();
     scatter_small_place(sorted, off, cnt, M * top_k, n_local, sl);
 }
@@ -842,9 +857,13 @@ extern "C" int gen_rad_router_topk(const RadArgs* a, RadStream s) {
     const long long n_expert = gen_geti_or(a, "n_expert", 0);
     const long long top_k    = gen_geti_or(a, "top_k", 0);
     const long long norm     = gen_geti_or(a, "norm", 0);
+    const long long norm_k   = gen_geti_or(a, "norm_k", 0);
+    const float norm_alpha   = (float)gen_getf(a, "norm_alpha", 1.0);
     if (n_expert <= 0 || n_expert > (long long)kMaxExpert || top_k <= 0 || top_k > n_expert)
         return GEN_NO(RAD_E_SHAPE);
     if (top_k > (long long)kWave) return GEN_NO(RAD_E_SHAPE);
+    if (norm_k < 0 || norm_k > n_expert || norm_k > (long long)kWave) return GEN_NO(RAD_E_SHAPE);
+    if (!std::isfinite(norm_alpha) || norm_alpha <= 0.0f) return GEN_NO(RAD_E_INVAL);
     if (lg->dtype != RAD_BF16 || w->dtype != RAD_BF16) return GEN_NO(RAD_E_DTYPE);
     if (ids->dtype != RAD_I32) return GEN_NO(RAD_E_DTYPE);
 
@@ -860,12 +879,12 @@ extern "C" int gen_rad_router_topk(const RadArgs* a, RadStream s) {
         hipLaunchKernelGGL((router_topk_kernel<NW, 8>), grid, blk, 0, (hipStream_t)s,
                            (const uint16_t*)lg->data, (int32_t*)ids->data, (uint16_t*)w->data,
                            (uint32_t)M, (uint32_t)n_expert, (uint32_t)top_k, (uint32_t)lg_ld,
-                           (int)norm);
+                           (int)norm, (uint32_t)norm_k, norm_alpha);
     else
         hipLaunchKernelGGL((router_topk_kernel<NW, 16>), grid, blk, 0, (hipStream_t)s,
                            (const uint16_t*)lg->data, (int32_t*)ids->data, (uint16_t*)w->data,
                            (uint32_t)M, (uint32_t)n_expert, (uint32_t)top_k, (uint32_t)lg_ld,
-                           (int)norm);
+                           (int)norm, (uint32_t)norm_k, norm_alpha);
     return hipGetLastError() == hipSuccess ? RAD_OK : GEN_NO(RAD_E_DEVICE);
 }
 
@@ -884,10 +903,14 @@ extern "C" int gen_rad_router_topk_scatter(const RadArgs* a, RadStream s) {
     const long long n_local  = gen_geti_or(a, "n_local", n_expert);
     const long long top_k    = gen_geti_or(a, "top_k", 0);
     const long long norm     = gen_geti_or(a, "norm", 0);
+    const long long norm_k   = gen_geti_or(a, "norm_k", 0);
+    const float norm_alpha   = (float)gen_getf(a, "norm_alpha", 1.0);
     const long long base     = gen_geti_or(a, "expert_base", 0);
     if (n_expert <= 0 || n_expert > (long long)kMaxExpert || top_k <= 0 || top_k > n_expert)
         return GEN_NO(RAD_E_SHAPE);
     if (top_k > (long long)kWave) return GEN_NO(RAD_E_SHAPE);
+    if (norm_k < 0 || norm_k > n_expert || norm_k > (long long)kWave) return GEN_NO(RAD_E_SHAPE);
+    if (!std::isfinite(norm_alpha) || norm_alpha <= 0.0f) return GEN_NO(RAD_E_INVAL);
     if (n_local <= 0 || n_local > n_expert) return GEN_NO(RAD_E_SHAPE);
     if (base < 0 || base + n_local > n_expert) return GEN_NO(RAD_E_SHAPE);
     Protect prot;
@@ -915,7 +938,7 @@ extern "C" int gen_rad_router_topk_scatter(const RadArgs* a, RadStream s) {
              (const uint16_t*)lg->data, (int32_t*)ids->data, (uint16_t*)w->data,                \
              (int32_t*)sorted->data, (int32_t*)off->data, (int32_t*)cnt->data, (uint32_t)M,     \
              (uint32_t)n_expert, (uint32_t)n_local, (uint32_t)top_k, (uint32_t)lg_ld, (int)norm,\
-             (int32_t)base, prot)
+             (uint32_t)norm_k, norm_alpha, (int32_t)base, prot)
     int rc;
     if (n_expert <= (long long)(8 * kWave)) {
         if      (nw == 8)  rc = GEN_RTS_L(8, 8);

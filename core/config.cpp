@@ -978,6 +978,26 @@ const std::vector<ConfigOpt>& config_opts() {
                     c->placement = v; return true;
                 },
                 [](const Config& c) { return c.placement; }),
+        opt_int_z("--moe-top-k", "N",
+                "override active routed experts per token at test time (1..32;\n"
+                "                                    0, the default: the model's trained k). Pair with\n"
+                "                                    --moe-norm-mode token_alpha to preserve residual norms",
+                &Config::moe_top_k, 0, 32, "0 (the model's)"),
+        opt_str_enum("--moe-norm-mode", "MODE",
+                "standard (default) | token_alpha | global_alpha -- Watch Your\n"
+                "                                    Norms routed-weight scaling when --moe-top-k differs from\n"
+                "                                    k_train (shared experts are never rescaled)",
+                &Config::moe_norm_mode, { "standard", "token_alpha", "global_alpha" },
+                "standard, token_alpha or global_alpha"),
+        opt_custom("--moe-norm-alpha", "A",
+                "scalar multiplier for routed expert weights under\n"
+                "                                    --moe-norm-mode global_alpha (default 1.0, must be > 0)",
+                [](const char* f, const char* v, Config* c, ParseCtx*) {
+                    double d = 0; if (!parse_num(f, v, &d)) return false;
+                    if (!(d > 0.0)) { RAD_ERR("--moe-norm-alpha must be > 0, not '%s'", v); return false; }
+                    c->moe_norm_alpha = d; return true;
+                },
+                [](const Config& c) { return fmt("%.4g", c.moe_norm_alpha); }),
         opt_str_enum("--control-vector", "MODE",
                 "off | on | disabled: load the control-vector file found\n"
                 "                                    for this model and start requests off (off) or on (on).\n"

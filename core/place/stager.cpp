@@ -400,9 +400,10 @@ int FileStager::init(const Program& prog, const Plan& plan, Mover* mover,
     /* A pass's rows each route n_expert_used of the model's n_expert experts, so a pass of
      * kWholeRows * n_expert / n_expert_used rows routes kWholeRows to an expert on average, on
      * every rank: an expert-parallel rank holds fewer experts and gets their share of the rows. */
-    whole_rows_ = routes_ && prog.meta.n_expert_used > 0
-                      ? (kWholeRows * prog.meta.n_expert + prog.meta.n_expert_used - 1) /
-                            prog.meta.n_expert_used
+    const int64_t active_top_k = prog.ctx.moe_top_k > 0 ? prog.ctx.moe_top_k
+                                                        : prog.meta.n_expert_used;
+    whole_rows_ = routes_ && active_top_k > 0
+                      ? (kWholeRows * prog.meta.n_expert + active_top_k - 1) / active_top_k
                       : 0;
     whole_ = false;
 

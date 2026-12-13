@@ -1000,6 +1000,21 @@ int Engine::read_metadata() {
     meta_.n_ctx_train     = geti("n_ctx_train", 0);
     meta_.n_expert        = geti("n_expert", 0);
     meta_.n_expert_used   = geti("n_expert_used", 0);
+    if (cfg_.moe_top_k > 0) {
+        if (meta_.n_expert > 0 && cfg_.moe_top_k > meta_.n_expert) {
+            RAD_ERR("--moe-top-k %lld exceeds the model's n_expert (%lld)",
+                    (long long)cfg_.moe_top_k, (long long)meta_.n_expert);
+            return RAD_E_INVAL;
+        }
+        RAD_INFO("moe top_k override: %lld -> %lld (norm_mode=%s%s)",
+                 (long long)meta_.n_expert_used, (long long)cfg_.moe_top_k,
+                 cfg_.moe_norm_mode.c_str(),
+                 cfg_.moe_norm_mode == "global_alpha"
+                     ? fmt(", alpha=%.4g", cfg_.moe_norm_alpha).c_str() : "");
+    } else if (cfg_.moe_norm_mode == "global_alpha" && cfg_.moe_norm_alpha != 1.0) {
+        RAD_INFO("moe norm scaling: global_alpha=%.4g (top_k=%lld)",
+                 cfg_.moe_norm_alpha, (long long)meta_.n_expert_used);
+    }
     meta_.n_expert_shared = geti("n_expert_shared", 0);
     meta_.rms_eps         = getf("rms_eps", 1e-6);
     meta_.rope_theta      = getf("rope_theta", 10000.0);
@@ -1257,6 +1272,10 @@ RadBuildCtx Engine::build_ctx(int rank, int64_t max_tok) const {
     /* A streamed-only op is declared only when the architecture streams and the flag asks
      * (kvstream_op_gated). */
     bc.kv_stream_ok = arch_probe_.kv_stream_ok;
+    bc.moe_top_k = cfg_.moe_top_k;
+    bc.moe_norm_mode = cfg_.moe_norm_mode == "token_alpha" ? 1
+                     : cfg_.moe_norm_mode == "global_alpha" ? 2 : 0;
+    bc.moe_norm_alpha = cfg_.moe_norm_alpha;
     /* The control vector, when one is loaded: this rank's view, or null. A plugin reads it at
      * declare only (the direction table never changes); the per-request switch rides the derived
      * mask, not this struct. */

@@ -356,6 +356,10 @@ typedef struct RadBuildCtx {
     int64_t  kv_host_tokens;
     int      trunk_shard;   /* --shard-trunk resolved: shard replicated FFN across ranks */
     int      attn_shard;    /* --shard-attn resolved: shard attention heads across attn_world */
+    /* ---- Watch Your Norms test-time MoE top-k & weight-norm scaling */
+    int64_t  moe_top_k;      /* --moe-top-k N: 0 = model default, else active experts per token */
+    int      moe_norm_mode;  /* --moe-norm-mode: 0 = standard, 1 = token_alpha, 2 = global_alpha */
+    double   moe_norm_alpha; /* --moe-norm-alpha A: scalar factor for global_alpha (0 -> 1.0) */
 } RadBuildCtx;
 
 /* The most instances (engine ranks) one process holds at once; every slot is below it. */

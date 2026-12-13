@@ -592,6 +592,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                      (long long)(mc.n_ff_shared / RAD_SCALE_GROUP), (long long)nb);
         }
         mc.norm_topk   = 1;
+        RAD_ARCH_TRY(MoeQ::apply_norm_override(&mc, ctx, "qwen4exp"));
         /* GPTQ calibration run, enabled by the same setting that names the output directory (a
          * calibration with nowhere to write would be a 1.34 GB allocation and two launches per
          * layer for nothing). A separate run from serving; see MoeQ::Config::calib. */

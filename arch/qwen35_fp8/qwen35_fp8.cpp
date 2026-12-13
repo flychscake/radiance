@@ -719,6 +719,7 @@ static int declare_trunk(RadBuilder* b, const RadModelMeta* meta, const RadBuild
          * top-k weights of a softmax over 256 experts sum to roughly 0.4 here, shrinking every
          * routed contribution by more than half. */
         mc.norm_topk = (int)meta_int2(meta, "qwen35.expert_weights_norm", "norm_topk_prob", 1);
+        RAD_ARCH_TRY(MoeQ::apply_norm_override(&mc, ctx, "qwen35moe"));
         const int64_t sh_all = meta_int2(meta, "qwen35.expert_shared_feed_forward_length",
                                          "shared_expert_intermediate_size", 0);
         if (sh_all > 0) {

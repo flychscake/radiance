@@ -54,9 +54,17 @@ AVX_KERNEL(router_topk) {
     const int64_t n_expert = p_int(a, "n_expert", lg->rank >= 2 ? lg->shape[lg->rank - 1] : 0);
     const int64_t top_k = p_int(a, "top_k", 1);
     const int norm = (int)p_int(a, "norm", 0);
+    const int64_t norm_k = p_int(a, "norm_k", 0);
+    const float norm_alpha = p_f32(a, "norm_alpha", 1.0f);
     if (n_expert <= 0 || top_k <= 0 || top_k > n_expert) return RAD_E_SHAPE;
+    if (norm_k < 0 || norm_k > n_expert) return RAD_E_SHAPE;
+    if (!std::isfinite(norm_alpha) || norm_alpha <= 0.0f) return RAD_E_INVAL;
     const int64_t M = numel(lg) / n_expert;
     if (M <= 0 || numel(ids) < M * top_k || numel(w) < M * top_k) return RAD_E_SHAPE;
+
+    const int64_t eff_norm_k = (norm && norm_k > 0) ? norm_k : top_k;
+    const int64_t sel_k      = top_k > eff_norm_k ? top_k : eff_norm_k;
+    const bool    use_tok_a  = norm && norm_k > 0 && norm_k != top_k;
 
     AVX_PARALLEL_FOR_IF(M * n_expert >= 1024)
     for (int64_t m = 0; m < M; ++m) {
@@ -70,19 +78,25 @@ AVX_KERNEL(router_topk) {
         float pv = INFINITY;
         int64_t pi = -1, kept = 0;
         float wsum = 0.0f;
-        for (int64_t r = 0; r < top_k; ++r) {
+        for (int64_t r = 0; r < sel_k; ++r) {
             if (!topk_next_f32(v, n_expert, &pv, &pi)) break;
             const float p = sc_exp(pv - mx) * inv;
-            st_int_dt(ids->dtype, ids->data, rowoff(ids, m, top_k) + r * laststride(ids), pi);
-            stt(w, rowoff(w, m, top_k) + r * laststride(w), p);
-            wsum += p;
-            ++kept;
+            if (r < top_k) {
+                st_int_dt(ids->dtype, ids->data, rowoff(ids, m, top_k) + r * laststride(ids), pi);
+                stt(w, rowoff(w, m, top_k) + r * laststride(w), p);
+                ++kept;
+            }
+            if (r < eff_norm_k) wsum += p;
         }
-        if (norm && wsum > 0.0f) {
-            const float n2 = 1.0f / wsum;
+        if ((norm && wsum > 0.0f) || norm_alpha != 1.0f) {
+            const float denom = use_tok_a ? std::fmax(wsum, 1e-8f) : wsum;
+            const float n2 = (norm && wsum > 0.0f) ? (1.0f / denom) : 1.0f;
             for (int64_t r = 0; r < kept; ++r) {
                 const int64_t off = rowoff(w, m, top_k) + r * laststride(w);
-                stt(w, off, ldt(w, off) * n2);
+                float wf = ldt(w, off);
+                if (norm && wsum > 0.0f) wf *= n2;
+                if (norm_alpha != 1.0f) wf *= norm_alpha;
+                stt(w, off, wf);
             }
         }
     }

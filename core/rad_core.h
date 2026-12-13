@@ -1233,6 +1233,11 @@ struct Config {
      * resume. Only the stored copy changes (KVManager::checkpoint_dtype): the live state keeps its
      * declared dtype, and a group already narrower (a bf16 conv window) is stored as it is. */
     std::string checkpoint_dtype = "f32";
+    /* Watch Your Norms (Ebing & Glavas, EMNLP 2026): test-time MoE active expert count override
+     * and routed-weight norm preservation (Eq. 4 token_alpha / Eq. 3 global_alpha). */
+    int64_t moe_top_k = 0;                   /* --moe-top-k N (0 = model default, 1..32) */
+    std::string moe_norm_mode = "standard";  /* --moe-norm-mode standard|token_alpha|global_alpha */
+    double  moe_norm_alpha = 1.0;            /* --moe-norm-alpha A (used for global_alpha) */
     bool    prefix_cache = true;
     /* Engine-internal, not a flag: plan a checkpoint stage on the card (KVManager::ckpt_stage).
      * The engine sets it at startup where the plugin can cut a step at a tail snapshot and

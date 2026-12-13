@@ -196,6 +196,8 @@ struct MoeQ {
          * units a routed GEMM's tail leaves idle. */
         int64_t shared_lo = 0, shared_hi = 0;
         int     norm_topk    = 1;   /* renormalise the kept routing weights to sum to one */
+        int64_t norm_k       = 0;   /* Watch Your Norms token_alpha: k_train denominator (0 = top_k) */
+        double  norm_alpha   = 1.0; /* Watch Your Norms global_alpha multiplier on routed weights */
         /* GLM routing (GlmRouter): sigmoid scores with a correction bias, top-k, `route_scale` on
          * the kept weights, which are then f32 in `ew`. */
         int     sigmoid_router = 0;
@@ -369,6 +371,28 @@ struct MoeQ {
      * row per token, is sized at max_tok and sliced by the pass offset. This is required, not an
      * optimisation: LinearQ and GateQuant slice input and output with the same `r0`, so a
      * pass-tall shared-expert output would be overrun on the second pass. */
+    static int apply_norm_override(Config* mc, const RadBuildCtx* ctx, const char* arch) {
+        if (!mc || !ctx) return RAD_OK;
+        const int64_t k_train = mc->top_k;
+        if (ctx->moe_top_k > 0) {
+            const int64_t max_k = mc->n_expert < 32 ? mc->n_expert : 32;
+            if (mc->n_expert <= 0 || ctx->moe_top_k > max_k) {
+                fprintf(stderr, "radiance: %s: --moe-top-k %lld out of range [1, %lld]\n",
+                        arch, (long long)ctx->moe_top_k, (long long)max_k);
+                return RAD_E_INVAL;
+            }
+            mc->top_k = ctx->moe_top_k;
+        }
+        if (ctx->moe_norm_mode == 1) {
+            mc->norm_k = (k_train > 0 && k_train != mc->top_k) ? k_train : 0;
+            mc->norm_alpha = 1.0;
+        } else if (ctx->moe_norm_mode == 2) {
+            mc->norm_k = 0;
+            mc->norm_alpha = ctx->moe_norm_alpha > 0.0 ? ctx->moe_norm_alpha : 1.0;
+        }
+        return RAD_OK;
+    }
+
     struct Wire {
         rad_buf x       = 0;   /* [max_tok, n_embd]  the residual stream */
         ActQ  h{};           /* [max_tok, n_embd]  normed input, then the block's delta */
@@ -1406,12 +1430,19 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
                                   RAD_INT("K", g.n_embd), RAD_STR("dtype", g.dtype)),
                        RAD_WEIGHTS(w_router)),
              {w.h.x}, {w.logits});
-    op_topk = rw(b, RAD_OP(b, "router_topk",
-                    RAD_PARAMS(RAD_RANGE("M", 1, c.rows), RAD_INT("n_expert", c.n_expert_all),
-                               RAD_INT("top_k", c.top_k), RAD_INT("norm", c.norm_topk),
-                               RAD_STR("dtype", g.dtype)),
-                    RAD_NOWEIGHTS),
-                {w.logits}, {w.ids, w.ew});
+    {
+        RadParam tkp[7];
+        int n_tkp = 0;
+        tkp[n_tkp++] = RAD_RANGE("M", 1, c.rows);
+        tkp[n_tkp++] = RAD_INT("n_expert", c.n_expert_all);
+        tkp[n_tkp++] = RAD_INT("top_k", c.top_k);
+        tkp[n_tkp++] = RAD_INT("norm", c.norm_topk);
+        tkp[n_tkp++] = RAD_STR("dtype", g.dtype);
+        if (c.norm_k > 0 && c.norm_k != c.top_k) tkp[n_tkp++] = RAD_INT("norm_k", c.norm_k);
+        if (c.norm_alpha != 1.0) tkp[n_tkp++] = RAD_F64("norm_alpha", c.norm_alpha);
+        op_topk = rw(b, rad_decl_op(b, "router_topk", tkp, n_tkp, RAD_NOWEIGHTS),
+                     {w.logits}, {w.ids, w.ew});
+    }
     }
     /* Protected experts are sorted last (`protect`); layers without them declare no protect
      * list, so it is the last parameter and cut off. */
@@ -1446,12 +1477,19 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
     /* Asked for only where a loaded library declares it: a CPU-only engine would refuse the
      * declare, and the two separate ops serve without it. */
     if (topk_scatter_rows > 0 && rad_op_declared(b, "router_topk_scatter")) {
-        const RadParam ps[] = { RAD_RANGE("M", 1, topk_scatter_rows),
-                                RAD_INT("n_expert", c.n_expert_all), RAD_INT("n_local", c.n_expert),
-                                RAD_INT("top_k", c.top_k), RAD_INT("norm", c.norm_topk),
-                                RAD_STR("dtype", g.dtype), RAD_INT("expert_base", c.expert_base),
-                                RAD_STR("protect", prot_list) };
-        op_topk_scatter = rw(b, rad_decl_op(b, "router_topk_scatter", ps, 7 + n_prot,
+        RadParam ps[10];
+        int n_ps = 0;
+        ps[n_ps++] = RAD_RANGE("M", 1, topk_scatter_rows);
+        ps[n_ps++] = RAD_INT("n_expert", c.n_expert_all);
+        ps[n_ps++] = RAD_INT("n_local", c.n_expert);
+        ps[n_ps++] = RAD_INT("top_k", c.top_k);
+        ps[n_ps++] = RAD_INT("norm", c.norm_topk);
+        ps[n_ps++] = RAD_STR("dtype", g.dtype);
+        ps[n_ps++] = RAD_INT("expert_base", c.expert_base);
+        if (prot_list) ps[n_ps++] = RAD_STR("protect", prot_list);
+        if (c.norm_k > 0 && c.norm_k != c.top_k) ps[n_ps++] = RAD_INT("norm_k", c.norm_k);
+        if (c.norm_alpha != 1.0) ps[n_ps++] = RAD_F64("norm_alpha", c.norm_alpha);
+        op_topk_scatter = rw(b, rad_decl_op(b, "router_topk_scatter", ps, n_ps,
                                             RAD_NOWEIGHTS),
                              {w.logits}, {w.ids, w.ew, w.sorted, w.eoff, w.ecnt});
     }
@@ -2325,14 +2363,19 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
                             "and it is not\n", l);
             return RAD_E_STATE;
         }
-        const RadParam fp[] = {
-            RAD_RANGE("M", 1, router_fused_rows), RAD_INT("K", g.n_embd),
-            RAD_INT("n_expert", c.n_expert_all), RAD_INT("n_local", c.n_expert),
-            RAD_INT("top_k", c.top_k), RAD_INT("norm", c.norm_topk),
-            RAD_STR("dtype", g.dtype), RAD_INT("expert_base", c.expert_base),
-            RAD_STR("protect", prot_list),
-        };
-        const int n_fp = (int)(sizeof(fp) / sizeof(fp[0])) - (prot_list ? 0 : 1);
+        RadParam fp[11];
+        int n_fp = 0;
+        fp[n_fp++] = RAD_RANGE("M", 1, router_fused_rows);
+        fp[n_fp++] = RAD_INT("K", g.n_embd);
+        fp[n_fp++] = RAD_INT("n_expert", c.n_expert_all);
+        fp[n_fp++] = RAD_INT("n_local", c.n_expert);
+        fp[n_fp++] = RAD_INT("top_k", c.top_k);
+        fp[n_fp++] = RAD_INT("norm", c.norm_topk);
+        fp[n_fp++] = RAD_STR("dtype", g.dtype);
+        fp[n_fp++] = RAD_INT("expert_base", c.expert_base);
+        if (prot_list) fp[n_fp++] = RAD_STR("protect", prot_list);
+        if (c.norm_k > 0 && c.norm_k != c.top_k) fp[n_fp++] = RAD_INT("norm_k", c.norm_k);
+        if (c.norm_alpha != 1.0) fp[n_fp++] = RAD_F64("norm_alpha", c.norm_alpha);
         const rad_weight fw[2] = { w_router, w_sgate };
         op_router_fused = rad_decl_op(b, "router_gemm_topk_scatter", fp, n_fp, fw, gate ? 2 : 1);
         if (op_router_fused) {
