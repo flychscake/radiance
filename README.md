@@ -1,8 +1,54 @@
-# radiance
+# radiance (Fork — Watch Your Norms MoE Routing)
+
+> **Fork notice:** This repository is an **unofficial fork** of [StillDeadcode/radiance](https://codeberg.org/StillDeadcode/radiance) (based on upstream `v2.9.0`). Upstream `v2.9.0` is preserved cleanly on the `main` branch; fork changes live on `feat/watch-your-norms`. All credit for Radiance belongs to Deadcode and the upstream Radiance contributors — please support upstream development on [Patreon](https://patreon.com/StillDeadcode).
 
 An inference server for AMD GPUs written in C++20 and HIP. It serves language and vision-language models, embeddings, rerankers, speech recognition, text-to-speech, music, image, video and 3D generation behind one process and one port.
 
 Its HTTP and WebSocket API speaks OpenAI (`/v1/chat/completions`, `/v1/completions`, `/v1/responses`, `/v1/embeddings`, `/v1/images/*`, `/v1/audio/*`, `/v1/videos`, `/v1/realtime`), Anthropic (`/v1/messages`), vLLM (`/v1/rerank`, `/v1/classify`, `/metrics`, `/tokenize`) and llama-server (`/completion`, `/infill`, `/props`). Architectures, kernel libraries and quantisers are `.so` plugins using a stable C ABI ([`docs/PLUGIN.md`](docs/PLUGIN.md)).
+
+### Fork Additions: Watch Your Norms (`token α` / `global α`)
+
+This fork adds training-free, AQL-graph-safe test-time MoE active-expert overrides (`--moe-top-k`) with **Watch Your Norms** routed-weight rescaling from:
+
+> **Watch Your Norms: On Test-Time Expert Reduction in Multilingual MoEs**  
+> Benedikt Ebing & Goran Glavaš, EMNLP 2026 ([arXiv:2612.13386](https://arxiv.org/abs/2612.13386))
+
+When changing an MoE model's active expert count `r` at inference time (`r < k_train` for speed or `r > k_train` for higher accuracy), standard TopK renormalization rescales the kept `r` weights to sum to `1.0`, distorting the MoE block's residual norm. Under `moe-norm-mode: token_alpha` (Eq. 4), routed expert weights are normalized against the `k_train` probability mass instead (leaving shared experts untouched):
+
+- **`r < k_train`** (e.g., `k=4` on a `k_train=8` MoE): $\alpha < 1$, dampening norm overshoot while cutting expert bandwidth in half.
+- **`r > k_train`** (e.g., `k=16` on a `k_train=8` MoE): $\alpha > 1$, preserving the un-diluted probability mass of experts `9..16`.
+- **`r == k_train`**: exact identity (byte-identical to upstream).
+
+**New YAML / CLI options** (currently wired for `qwen4exp_fp8` and `qwen35_fp8` across `libr4d`, `libgeneric`, `libavx`, and `libref`):
+
+```yaml
+models:
+  qwen4-35b-a3b:
+    model: radiance_models/qwen4-35b-a3b-iq4r-v4-df2.rad
+    # High-accuracy mode (Eq. 4 token_alpha at k=16):
+    moe-top-k: 16
+    moe-norm-mode: token_alpha
+
+    # Fast mode (Eq. 4 token_alpha at k=4):
+    # moe-top-k: 4
+    # moe-norm-mode: token_alpha
+
+    # Or Eq. 3 global_alpha:
+    # moe-top-k: 4
+    # moe-norm-mode: global_alpha
+    # moe-norm-alpha: 0.70
+```
+
+**Verified on RX 9070 XT (16 GiB VRAM, `Qwen4-35B-A3B-IQ4R-V4` + DFlash2, `expert_tiered`, AQL graph capture on, 512 greedy tokens):**
+
+| Setting | Decode speed | Base VRAM expert slab | Arena lent during decode |
+|---|---:|---:|---:|
+| `k=8` stock (baseline) | 280.0 tok/s | 5,042 slots | +847 slots |
+| `k=4` + `token_alpha` | 287.9 tok/s | 5,104 slots | +793 slots |
+| `k=4` + `global_alpha=0.70` | 309.3 tok/s | 5,104 slots | +793 slots |
+| `k=16` + `token_alpha` | 234.2 tok/s | 4,920 slots | +955 slots |
+
+---
 
 **Hardware support:**
 - **AMD RDNA4** (`gfx1200`, `gfx1201`, `gfx12-generic`): `libr4d` and `plugin/glm` (EXL3-V3 plugins are maintained out of tree).
@@ -14,11 +60,11 @@ Its HTTP and WebSocket API speaks OpenAI (`/v1/chat/completions`, `/v1/completio
 - **Shared GPU fallback**: `libgeneric` supplies hardware-neutral HIP kernels behind every GPU kernel library.
 - **CPU (x86-64)**: `libavx` (AVX-512 / AVX2+FMA / AVX / scalar) serves every model without a GPU.
 
-Support development on [Patreon](https://patreon.com/StillDeadCode).
-
 ---
 
-## Quick Start (Docker)
+## Quick Start (Docker — Upstream Image)
+
+> Note: Pre-built `stilldeadcode/radiance` Docker images track upstream Radiance and do not include this fork's Watch Your Norms patches; build from source below to use `--moe-top-k` / `--moe-norm-mode`.
 
 The host needs Docker and an `amdgpu` kernel driver supporting ROCm 10.1 (no host ROCm install required). Enable **Above 4G Decoding** and **Resizable BAR** in firmware for full performance.
 
@@ -48,7 +94,7 @@ curl -s localhost:8000/v1/chat/completions -H 'Content-Type: application/json' \
 Requires Linux, git, CMake 3.21+, Ninja, and C++20 (tested with the `clang` shipped in ROCm 10.1; ROCm 7.2 is also supported; set `ROCM_PATH` if not `/opt/rocm`).
 
 ```sh
-git clone https://codeberg.org/StillDeadcode/radiance.git && cd radiance
+git clone https://github.com/flychscake/radiance.git && cd radiance
 ./build.sh                                                 # build for attached GPUs + fast tests
 ./build.sh --no-hip                                        # host CPU backend only
 cmake -S . -B build -G Ninja -DRAD_GPU_TARGETS='gfx1201'   # cross-compile for specific targets
